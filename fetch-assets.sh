@@ -4,7 +4,7 @@
 # 可覆盖环境变量: WD_REPO / WD_TAG / WD_RELEASE_BASE
 set -euo pipefail
 
-REPO="${WD_REPO:-Bryce-queen/waterdrop-input-kit}"
+REPO="${WD_REPO:-Bryce-queen/steamdeck-wetype-voice-kit}"
 TAG="${WD_TAG:-v1.0}"
 BASE="${WD_RELEASE_BASE:-https://github.com/$REPO/releases/download/$TAG}"
 KIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

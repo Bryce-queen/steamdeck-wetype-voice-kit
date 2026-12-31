@@ -49,7 +49,7 @@
 
 ## Release 资产（不入 git，`fetch-assets.sh` 自动下载）
 
-Release 页：<https://github.com/Bryce-queen/waterdrop-input-kit/releases/tag/v1.0>
+Release 页：<https://github.com/Bryce-queen/steamdeck-wetype-voice-kit/releases/tag/v1.0>
 
 | 资产 | 大小 | 仓库内落盘位置 | SHA-256（前 12 位） |
 |---|---|---|---|
@@ -64,8 +64,8 @@ Release 页：<https://github.com/Bryce-queen/waterdrop-input-kit/releases/tag/v
 ## 快速开始
 
 ```bash
-git clone https://github.com/Bryce-queen/waterdrop-input-kit.git
-cd waterdrop-input-kit
+git clone https://github.com/Bryce-queen/steamdeck-wetype-voice-kit.git
+cd steamdeck-wetype-voice-kit
 
 ./fetch-assets.sh        # 联网下载 3 个 Release 大文件并校验（约 351 MB）
 bash restore.sh --check  # 只读预演：不写任何文件，看当前缺什么
@@ -115,8 +115,8 @@ bash restore.sh          # 正式部署（幂等，已就绪的自动跳过）
 2. 按「适用环境」装系统级 **Flatpak Fcitx5**；需要游戏模式插件的话再装 **Decky Loader**（都走官方源）。
 3. 取回本仓库并拉大文件：
    ```bash
-   git clone https://github.com/Bryce-queen/waterdrop-input-kit.git
-   cd waterdrop-input-kit
+   git clone https://github.com/Bryce-queen/steamdeck-wetype-voice-kit.git
+   cd steamdeck-wetype-voice-kit
    ./fetch-assets.sh
    ```
 4. 跑 `bash restore.sh --check` 看缺什么 → `bash restore.sh` 开装。首次预期：第 3 步装桌面版（免密）→ 第 4 步写入约 250 MB 文件 → 第 6 步装 Vinput + 解压模型 → 第 7 步打补丁/写 controls → 两次 `pkexec` 密码框。完成后注销重登。
