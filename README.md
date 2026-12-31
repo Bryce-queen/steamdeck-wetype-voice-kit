@@ -35,6 +35,26 @@
 
 ## 仓库内容（git 追踪）
 
+clone 并跑完 `fetch-assets.sh` 之后的目录（`*` = 不入 git，由 `fetch-assets.sh` 从 Release 下载）：
+
+```text
+steamdeck-wetype-voice-kit/
+├── README.md                        # 本文件
+├── checksums.sha256                 # 7 个部署文件的 SHA-256
+├── restore.sh                       # 一键部署器
+├── fetch-assets.sh                  # 下载 Release 大文件并校验
+├── payload.tar.gz *                 # 脱敏版运行时 + 配置
+├── assets/
+│   ├── Vinput-full-x86_64.flatpak   # Vinput 2.4.2 完整包
+│   ├── vinput-model-x-asr-zh-en-punct-int8.tar.gz *  # 语音模型
+│   ├── waterdrop-installer.tar.gz * # 水滴官方安装器
+│   └── decky/
+│       ├── controls.json
+│       ├── waterdrop-0.3.87-main.py.orig
+│       └── waterdrop-0.3.87-main.py.patched
+└── .gitignore
+```
+
 | 路径 | 大小 | 说明 |
 |---|---|---|
 | `restore.sh` | 36 KB | 一键部署器（9 步、幂等；支持 `--check` / `--dry-run` / `--help`） |
@@ -71,6 +91,10 @@ cd steamdeck-wetype-voice-kit
 bash restore.sh --check  # 只读预演：不写任何文件，看当前缺什么
 bash restore.sh          # 正式部署（幂等，已就绪的自动跳过）
 ```
+
+不想用 git：在 Release 页下载 **Source code (zip)**（或 `git archive`）解压后进目录，后面同样跑 `./fetch-assets.sh`。也可以自己把 3 个资产下载到上表「落盘位置」；`fetch-assets.sh` 只跳过已就位且校验通过的文件（要重下加 `--force`），需要 `curl` 与 `sha256sum`。
+
+手动校验：`sha256sum -c checksums.sha256`（7 个文件全就位后应全部 `成功 / OK`）。
 
 装完注销重登（或重启）一次最稳。`restore.sh` 退出码 0 表示自检全过；有 ✗ 会列在最后，修掉后重跑即可。
 
@@ -128,6 +152,25 @@ bash restore.sh          # 正式部署（幂等，已就绪的自动跳过）
 - payload 里的 Python venv（`wetype-cloud` 等小工具用）按 SteamOS 的 Python 3.14 构建；若新系统换成别的 Python 版本，这些云小工具可能失效（输入法引擎本体不走 venv），需要时自行重建 venv。
 - 脚本只写 KWin 的 `InputMethod` 与 `VirtualKeyboardMode` 两个键，不碰 `kwinrc` 其它内容。
 
+## 装好之后怎么用（速查）
+
+桌面模式（KDE）：
+
+- **微信输入法**：右 Ctrl 说话，松开上屏；打 `nihao` 出候选。
+- **Vinput 听写**：左 Alt 触发，走 Fcitx5，任意应用输入框都能用。
+- **水滴桌面版**：登录后右下角有悬浮水滴麦克风；应用菜单 →「工具」→「水滴语音输入」；点水滴下方键盘图标（或按住 L1 再按菜单键 ≡）展开/收起触字键盘。
+
+游戏模式（Steam 游戏里）：
+
+- 先在游戏里打开游戏自己的聊天框。悬浮水滴来自 Decky 插件「水滴语音输入插件版」（「…」→ Decky → 插件面板可打开设置：悬浮、皮肤、录音时长等）。
+- **语音**：轻点水滴开始录音，再点一次提前识别（倒计时到也会自动识别），文字进草稿。
+- **触字键盘**：按手柄 **菜单键（≡）** 呼出/隐藏；九宫格、全键盘用插件内置词库（拼音、英文、符号），不依赖 Fcitx5。
+- **填入**：打完按 **RT**（或点键盘上的「填入游戏」）把草稿填进游戏聊天框；**发送还是按游戏自己的按键**。
+- **手柄语音快捷键**（可选）：在插件设置「语音快捷键」里绑 Steam Deck 内置手柄按键，还能在「组合键」里再选一个配对；本套件写入的基准是 `voice_shortcut: off`，默认只靠点悬浮水滴。
+- **不用改 Steam Input 布局**：插件直接读内置手柄（Steam Deck 自带手柄；标准外接手柄经 SDL2 尽力支持）。
+
+键位、九宫格、皮肤、待处理文字等细节见插件自带说明：`~/homebrew/plugins/水滴语音输入插件版/README.md`。
+
 ## 恢复后验证
 
 1. 微信输入法：任意输入框打 `nihao` → 出现「你好」；右 Ctrl 说话松开上屏。
@@ -154,3 +197,15 @@ bash restore.sh          # 正式部署（幂等，已就绪的自动跳过）
 - 有改动时 `restore.sh` 会重载一次 Fcitx5（输入法重启一下，已开的窗口重新聚焦即可）；Vinput 听写一时没反应就等模型加载几秒。
 - 游戏模式不走微信输入法桌面进程：游戏内中文靠触字键盘（Steam+X / 水滴插件）和 Vinput 听写。
 - 第三方组件的版权归各自作者；`assets/Vinput-full-x86_64.flatpak`、`waterdrop-installer.tar.gz`、开源脚本来源均按原样分发，本仓库只提供打包与部署脚本。如相关作者有异议，请开 issue 联系删除。
+
+## 第三方组件与来源
+
+本仓库只做打包、配置与部署脚本；下列组件的版权归各自作者：
+
+| 组件 | 来源 | 说明 |
+|---|---|---|
+| 微信输入法 Linux 引擎 `libfcitx5-wetype.so` + Android 引擎运行时 | GitHub 项目 `zhl-HFUT/vtype-linux` 的编译产物 | 源码与 NDK（约 3 GB）不随仓库分发 |
+| Vinput 2.4.2（听写） | Fcitx5 附加件 `org.fcitx.Fcitx5.Addon.Vinput`（Flatpak） | `assets/Vinput-full-x86_64.flatpak` 原样分发，固定 commit `865a6021…` |
+| 水滴语音输入：桌面版 0.1.116 / Decky 插件 0.3.87 | 第三方闭源，作者发布的「一键双装」安装器原件（`waterdrop-installer.tar.gz`，未改动） | 安装需管理员权限；插件目录自带 `LICENSE`（GPL-3.0-or-later）与 `DECKY-API-LICENSE` |
+| Decky Loader | SteamDeckHomebrew 官方安装器 <https://decky.xyz> | 不随仓库分发，需自行安装 |
+| 语音模型 | sherpa-onnx 的 X-ASR 中英双语标点 int8 模型 | 解压到 `~/.var/app/org.fcitx.Fcitx5/data/vinput/`，离线可用 |
