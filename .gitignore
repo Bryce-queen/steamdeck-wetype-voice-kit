@@ -1,0 +1,24 @@
+# ===== 大文件（走 GitHub Releases，用 ./fetch-assets.sh 下载；不要 commit）=====
+/payload.tar.gz
+/payload*.tar.gz
+/assets/*.tar.gz
+*.part
+
+# ===== 解包出来的模型/大文件，不要入库 =====
+*.onnx
+*.onnx.data
+
+# ===== 本地测试 / 恢复产物，不要入库 =====
+/.local/
+/Backups/
+/deploy-snapshots/
+*.log
+
+# ===== 凭据与私钥，不要入库 =====
+.git-credentials
+.netrc
+.env
+.env.*
+*.pem
+*.key
+id_rsa*

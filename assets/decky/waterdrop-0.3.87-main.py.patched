@@ -1,0 +1,799 @@
+import asyncio
+import contextlib
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import stat
+from time import monotonic
+
+try:
+    import decky
+except ImportError:
+    decky = None
+
+import importlib.util
+
+_meter_spec = importlib.util.spec_from_file_location("waterdrop_level_meter", Path(__file__).with_name("level_meter.py"))
+_meter_module = importlib.util.module_from_spec(_meter_spec)
+_meter_spec.loader.exec_module(_meter_module)
+LevelMeter = _meter_module.LevelMeter
+
+_nine_spec = importlib.util.spec_from_file_location("waterdrop_nine_key", Path(__file__).with_name("nine_key.py"))
+nine_key = importlib.util.module_from_spec(_nine_spec)
+_nine_spec.loader.exec_module(nine_key)
+
+_prediction_spec = importlib.util.spec_from_file_location(
+    "waterdrop_text_prediction", Path(__file__).with_name("text_prediction.py")
+)
+text_prediction = importlib.util.module_from_spec(_prediction_spec)
+_prediction_spec.loader.exec_module(text_prediction)
+
+BUS_NAME = "org.fcitx.Vinput"
+OBJECT_PATH = "/org/fcitx/Vinput"
+INTERFACE = "org.fcitx.Vinput.Service"
+RECORDING_LIMIT = 60
+logger = logging.getLogger("Vinput Voice Keyboard")
+ICON_SIZES = {"standard", "large"}
+SKINS = {"original", "cyberpunk", "forge", "gothic", "pixel", "space"}
+
+
+_pad_spec = importlib.util.spec_from_file_location("waterdrop_pad_input", Path(__file__).with_name("pad_input.py"))
+_pad_module = importlib.util.module_from_spec(_pad_spec)
+_pad_spec.loader.exec_module(_pad_module)
+steam_deck_controller = _pad_module.open_deck
+
+
+# Linux hid-steam Steam Deck state report byte and bit positions.
+VOICE_BUTTON_BITS = {
+    "L4": (13, 1), "L5": (9, 7), "R4": (13, 2), "R5": (10, 0),
+    "L1": (8, 3), "L2": (8, 1), "L3": (10, 6),
+    "R1": (8, 2), "R2": (8, 0), "R3": (11, 2),
+    "A": (8, 7), "B": (8, 5), "X": (8, 6), "Y": (8, 4),
+    "↑": (9, 0), "↓": (9, 3), "←": (9, 2), "→": (9, 1),
+}
+NATIVE_KEYBOARD_CHORD_BITS = ((9, 5), VOICE_BUTTON_BITS["X"])
+
+
+def valid_voice_shortcut(value):
+    if not isinstance(value, str) or len(value) > 5:
+        return False
+    if value == "off":
+        return True
+    parts = value.split("+")
+    return len(parts) <= 2 and len(set(parts)) == len(parts) and all(key in VOICE_BUTTON_BITS for key in parts)
+
+
+class ShortcutHold:
+    """Track the transition into and out of a shortcut hold."""
+    def __init__(self, bits, *, allow_partial_release=False):
+        self.bits = bits
+        self.allow_partial_release = allow_partial_release
+        self.armed = False
+        self.active = False
+
+    def update(self, report):
+        if len(report) != 64 or report[:3] != bytes((1, 0, 9)):
+            return None
+        pressed = [bool(report[byte] & (1 << bit)) for byte, bit in self.bits]
+        can_rearm = not any(pressed) or (self.allow_partial_release and not all(pressed))
+        if self.active and not all(pressed):
+            self.active = False
+            self.armed = can_rearm
+            return "released"
+        if can_rearm:
+            self.armed = True
+        elif self.armed and all(pressed):
+            self.active = True
+            self.armed = False
+            return "pressed"
+        return None
+
+
+def valid_control(key, value, default):
+    if key == "voice_shortcut":
+        return valid_voice_shortcut(value)
+    if key in ("floating_position", "keyboard_position", "gamepad_keyboard_position"):
+        return value is None or (
+            isinstance(value, dict) and set(value) == {"x", "y"}
+            and all(type(axis) in (int, float) and 0 <= axis <= 1 for axis in value.values())
+        )
+    return (
+        type(value) is type(default)
+        and (key != "recording_seconds" or 3 <= value <= 20)
+        and (key != "icon_size" or value in ICON_SIZES)
+        and (key != "keyboard_layout" or value in ("full", "nine", "gamepad"))
+        and (key != "skin" or value in SKINS)
+    )
+
+
+class Plugin:
+    def __init__(self):
+        self.monitor = None
+        self.reader = None
+        self.recording_timer = None
+        self.lock = asyncio.Lock()
+        self.recording = False
+        self.recording_owner = None
+        self.pending_result = None
+        self.partial = ""
+        self.error = ""
+        settings_dir = os.environ.get("DECKY_PLUGIN_SETTINGS_DIR")
+        self.settings_file = Path(settings_dir, "controls.json") if settings_dir else None
+        self.env = {
+            **os.environ,
+            "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}",
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{os.getuid()}/bus",
+        }
+        self.keyboard_lock = asyncio.Lock()
+        self.keyboard_process = None
+        self.keyboard_session = None
+        self.level_meter = LevelMeter(self.env)
+        self.shortcut_task = None
+        self.gamepad_task = None
+        self.gamepad_session = None
+        self.game_mic_task = None
+        self.game_mic_label = ""
+        self.game_mic_label_until = 0
+        self.desktop_game_view = None
+
+    async def _x_properties(self, env, *arguments):
+        process = await asyncio.create_subprocess_exec(
+            "/usr/bin/xprop", *arguments, env={**env, "LC_ALL": "C"},
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            output, _ = await asyncio.wait_for(process.communicate(), 1)
+            return output.decode(errors="replace") if not process.returncode else ""
+        finally:
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+
+    async def _desktop_game_focused(self, env):
+        root = await self._x_properties(env, "-root", "_NET_ACTIVE_WINDOW")
+        window = re.search(r"window id # (0x[0-9a-f]+)$", root.strip())
+        if not window or window[1] == "0x0":
+            return False
+        props = await self._x_properties(env, "-id", window[1], "WM_CLASS", "STEAM_GAME")
+        # Steam 客户端自己的窗口（steamwebhelper）也带着 STEAM_GAME=769，不代表游戏在前台。
+        if re.search(r"^STEAM_GAME\(CARDINAL\) = 769$", props, re.MULTILINE):
+            return False
+        return bool(re.search(r'^WM_CLASS\(STRING\) = "steam_app_[0-9]+"', props, re.MULTILINE)
+                    or re.search(r"^STEAM_GAME\(CARDINAL\) = [1-9][0-9]*$", props, re.MULTILINE))
+
+    async def _desktop_display(self):
+        session = await asyncio.create_subprocess_exec(
+            "/usr/bin/systemctl", "--user", "show-environment", env=self.env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            output, _ = await asyncio.wait_for(session.communicate(), 2)
+        finally:
+            if session.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    session.kill()
+                await session.wait()
+        return dict(line.split("=", 1) for line in output.decode(errors="replace").splitlines()
+                    if line.startswith(("DISPLAY=", "WAYLAND_DISPLAY=", "XAUTHORITY=")))
+
+    async def _watch_game_mic(self):
+        view = None
+        previous = None
+        retry_at = 0
+        last_session = None
+        desktop = {}
+        refresh_at = 0
+        root = Path(__file__).resolve().parent
+        lib = str(root / "lib")
+        try:
+            while True:
+                settings = self._read_controls()
+                gamescope = Path(self.env["XDG_RUNTIME_DIR"], "gamescope-environment").is_file()
+                socket = self._gamescope_socket() if gamescope else None
+                if not socket and monotonic() >= refresh_at:
+                    with contextlib.suppress(OSError, asyncio.TimeoutError):
+                        desktop = await self._desktop_display()
+                    refresh_at = monotonic() + 5
+                wayland = socket.name if socket else desktop.get("WAYLAND_DISPLAY", "")
+                env = {**self.env, **desktop, "WAYLAND_DISPLAY": wayland, "GDK_BACKEND": "wayland",
+                       "GI_TYPELIB_PATH": lib, "LD_LIBRARY_PATH": lib}
+                session_key = bool(socket), wayland
+                if session_key != last_session and view is not None:
+                    self.desktop_game_view = None
+                    await self._close_game_mic(view)
+                    view = None
+                    previous = None
+                last_session = session_key
+                visible = False
+                try:
+                    if wayland and settings["floating_enabled"]:
+                        if socket:
+                            game = await self.get_game_target()
+                            visible = bool(game.get("target") and game.get("focused"))
+                        elif desktop.get("DISPLAY"):
+                            visible = await self._desktop_game_focused(env)
+                except (OSError, asyncio.TimeoutError):
+                    pass
+                state = {
+                    "visible": visible,
+                    "skin": settings["skin"],
+                    "size": settings["icon_size"],
+                    "position": settings["floating_position"],
+                    "label": self.game_mic_label if socket and monotonic() < self.game_mic_label_until else "",
+                    "keyboard": settings["keyboard_enabled"],
+                }
+                if not socket:
+                    state.update(seconds=settings["recording_seconds"], sounds=settings["sounds_enabled"],
+                                 layout=settings["keyboard_layout"], editing=settings["editing_enabled"],
+                                 animations=settings["animations_enabled"])
+                if view and view.returncode is not None:
+                    logger.warning("Game microphone overlay exited (%s)", view.returncode)
+                    view = None
+                    previous = None
+                    retry_at = monotonic() + 10
+                if visible and view is None and monotonic() >= retry_at:
+                    script = "game_mic_view.py" if socket else "desktop_game_mic.py"
+                    if not socket and self.settings_file:
+                        env["XDG_CONFIG_HOME"] = str(self.settings_file.parent / "desktop")
+                    try:
+                        view = await asyncio.create_subprocess_exec(
+                            "/usr/bin/python3", "-B", str(root / script),
+                            *(("--gamescope",) if socket else ()), env=env, stdin=asyncio.subprocess.PIPE,
+                        )
+                    except OSError:
+                        logger.exception("Could not start the game microphone overlay")
+                        retry_at = monotonic() + 10
+                if view and state != previous:
+                    await self._write_game_mic(view, state)
+                    previous = state
+                self.desktop_game_view = view if visible and not socket else None
+                await asyncio.sleep(0.35)
+        finally:
+            self.desktop_game_view = None
+            if view is not None:
+                await self._close_game_mic(view)
+
+    async def _write_game_mic(self, view, state):
+        if view is None or view.returncode is not None or view.stdin.is_closing():
+            return False
+        try:
+            view.stdin.write(json.dumps(state).encode() + b"\n")
+            await view.stdin.drain()
+            return True
+        except (BrokenPipeError, ConnectionResetError):
+            return False
+
+    async def _close_game_mic(self, view):
+        view.stdin.close()
+        try:
+            await asyncio.wait_for(view.wait(), 4)
+        except asyncio.TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                view.kill()
+            await view.wait()
+
+    async def set_game_mic_label(self, label):
+        if isinstance(label, str) and re.fullmatch(r"(?:[1-9][0-9]?s|···)?", label):
+            self.game_mic_label = label
+            self.game_mic_label_until = monotonic() + 2
+
+    async def _voice_button(self, shortcut, event, desktop_voice_view):
+        if event == "pressed":
+            view = self.desktop_game_view
+            if await self._write_game_mic(view, {"action": event}):
+                return view
+        elif desktop_voice_view is not None:
+            await self._write_game_mic(desktop_voice_view, {"action": event})
+            return None
+        await decky.emit("waterdrop_shortcut", shortcut, event)
+        return None
+
+    async def _call(self, method, *args):
+        process = await asyncio.create_subprocess_exec(
+            "busctl", "--user", "--json=short", "--timeout=6s", "call",
+            BUS_NAME, OBJECT_PATH, INTERFACE, method, *args,
+            env=self.env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            out, err = await asyncio.wait_for(process.communicate(), 8)
+        finally:
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+        if process.returncode:
+            raise RuntimeError(err.decode(errors="replace").strip() or "Vinput 服务调用失败")
+        return json.loads(out)["data"] if out.strip() else []
+
+    async def _ensure_monitor(self):
+        if self.reader and not self.reader.done():
+            return
+        match = f"type='signal',sender='{BUS_NAME}',path='{OBJECT_PATH}',interface='{INTERFACE}'"
+        self.monitor = await asyncio.create_subprocess_exec(
+            "busctl", "--user", "--json=short", f"--match={match}", "monitor",
+            env=self.env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        await asyncio.sleep(0.1)
+        if self.monitor.returncode is not None:
+            details = (await self.monitor.stderr.read()).decode(errors="replace").strip()
+            raise RuntimeError(details or "无法监听 Vinput 识别结果")
+        self.reader = asyncio.create_task(self._read_monitor(self.monitor))
+
+    async def _read_monitor(self, process):
+        try:
+            async for line in process.stdout:
+                try:
+                    event = json.loads(line)
+                    value = event["payload"]["data"]
+                    member = event["member"]
+                    result = self.pending_result
+                    if member == "RecognitionPartial" and (self.recording or result):
+                        self.partial = value[0]
+                    elif member == "DaemonNotification" and result:
+                        self.error = value[3] or value[0]
+                    elif result and not result.done():
+                        if member == "RecognitionResult":
+                            result.set_result(json.loads(value[0]).get("commit_text", ""))
+                        elif member == "StatusChanged" and value[0] == "idle":
+                            result.set_result("")
+                    if member == "StatusChanged" and value[0] == "idle":
+                        self.recording = False
+                        self.recording_owner = None
+                        await self.level_meter.stop()
+                except (KeyError, IndexError, ValueError, TypeError):
+                    logger.debug("Ignored malformed Vinput event")
+        finally:
+            result = self.pending_result
+            if result and not result.done():
+                result.set_result("")
+                self.error = "Vinput 服务连接已中断"
+
+    async def _close_monitor(self):
+        if self.monitor and self.monitor.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                self.monitor.terminate()
+            await self.monitor.wait()
+        if self.reader:
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.reader
+
+    def configure_shortcuts(self, controls):
+        if self.shortcut_task:
+            self.shortcut_task.cancel()
+        voice = controls["voice_shortcut"]
+        block_chord = controls["disable_steam_x"]
+        native_keyboard = controls["bpm_native_keyboard_fix"] or block_chord
+        self.shortcut_task = (
+            asyncio.create_task(self.watch_shortcuts(voice, native_keyboard, block_chord))
+            if decky and (voice != "off" or native_keyboard) else None
+        )
+
+    async def watch_shortcuts(self, voice_shortcut, native_keyboard, block_chord):
+        while True:
+            fd = steam_deck_controller()
+            if fd is None:
+                await asyncio.sleep(1)
+                continue
+            voice = (ShortcutHold([VOICE_BUTTON_BITS[key] for key in voice_shortcut.split("+")])
+                     if voice_shortcut != "off" else None)
+            keyboard = (ShortcutHold(NATIVE_KEYBOARD_CHORD_BITS, allow_partial_release=True)
+                        if native_keyboard else None)
+            desktop_voice_view = None
+            try:
+                while True:
+                    for _ in range(64):
+                        try:
+                            report = os.read(fd, 64)
+                        except BlockingIOError:
+                            break
+                        if not report:
+                            raise OSError("Steam Deck controller disconnected")
+                        voice_event = voice.update(report) if voice else None
+                        if voice_event:
+                            desktop_voice_view = await self._voice_button(
+                                voice_shortcut, voice_event, desktop_voice_view,
+                            )
+                        keyboard_event = keyboard.update(report) if keyboard else None
+                        if keyboard_event and (block_chord or self._gamescope_socket() is None):
+                            await decky.emit("waterdrop_bpm_keyboard_chord", keyboard_event)
+                    await asyncio.sleep(.025)
+            except OSError:
+                if voice and voice.active:
+                    desktop_voice_view = await self._voice_button(
+                        voice_shortcut, "disconnected", desktop_voice_view,
+                    )
+                if keyboard and keyboard.active:
+                    await decky.emit("waterdrop_bpm_keyboard_chord", "disconnected")
+            finally:
+                try:
+                    if desktop_voice_view is not None:
+                        await self._write_game_mic(desktop_voice_view, {"action": "disconnected"})
+                finally:
+                    os.close(fd)
+            await asyncio.sleep(.5)
+
+    async def watch_gamepad(self):
+        controller = _pad_module.Controller()
+        try:
+            while True:
+                for device, direction, buttons, x, y, a_released in controller.poll():
+                    if "Start" in buttons and await self._write_game_mic(self.desktop_game_view, {"action": "keyboard"}):
+                        buttons = [button for button in buttons if button != "Start"]
+                    session = self.gamepad_session
+                    if session or any(button in ("Toggle", "Start", "Back", "RT") for button in buttons):
+                        await decky.emit("waterdrop_gamepad", session, device, direction, buttons, x, y, a_released)
+                await asyncio.sleep(.024)
+        finally:
+            controller.close()
+
+    async def set_gamepad_session(self, session, enabled):
+        if isinstance(session, str) and len(session) <= 80:
+            if enabled is True:
+                self.gamepad_session = session
+            elif self.gamepad_session == session:
+                self.gamepad_session = None
+
+    async def _main(self):
+        self.configure_shortcuts(self._read_controls())
+        if decky:
+            self.gamepad_task = asyncio.create_task(self.watch_gamepad())
+            self.game_mic_task = asyncio.create_task(self._watch_game_mic())
+        logger.info("Vinput Voice Keyboard loaded")
+
+    async def _unload(self):
+        if self.game_mic_task:
+            self.game_mic_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.game_mic_task
+            self.game_mic_task = None
+        if self.gamepad_task:
+            self.gamepad_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.gamepad_task
+            self.gamepad_task = None
+        self.gamepad_session = None
+        async with self.keyboard_lock:
+            await self._close_keyboard()
+        if self.shortcut_task:
+            self.shortcut_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.shortcut_task
+            self.shortcut_task = None
+        await self.level_meter.stop()
+        if self.recording or self.pending_result is not None:
+            with contextlib.suppress(Exception):
+                await self._call("CancelOperation", "b", "false")
+        self._clear_timer()
+        await self._close_monitor()
+
+    def _clear_timer(self):
+        if self.recording_timer:
+            self.recording_timer.cancel()
+            self.recording_timer = None
+
+    async def _expire_recording(self):
+        await asyncio.sleep(RECORDING_LIMIT)
+        async with self.lock:
+            self.recording_timer = None
+            if self.recording:
+                await self._cancel_recording()
+                self.error = "录音已达到 60 秒，请重新开始"
+
+    async def get_status(self):
+        try:
+            status, = await self._call("GetStatus")
+            return {"available": True, "status": status, **await self.get_live_state()}
+        except Exception as error:
+            return {"available": False, "error": str(error)}
+
+    async def get_audio_level(self):
+        return {"level": round(self.level_meter.level, 3)}
+
+    async def get_live_state(self):
+        return {"recording": self.recording, "owner": self.recording_owner, "partial": self.partial, "error": self.error}
+
+    async def start_recording(self, owner="panel"):
+        if owner not in {"panel", "floating"}:
+            return {"success": False, "error": "无效的语音输入操作"}
+        async with self.lock:
+            if self.recording:
+                return {"success": False, "error": "已有录音正在进行"}
+            if self.pending_result is not None:
+                return {"success": False, "error": "正在等待上一段录音的识别结果"}
+            try:
+                await self._ensure_monitor()
+                self.partial = self.error = ""
+                await self._call("StartRecording")
+                self.recording = True
+                self.recording_owner = owner
+                self.level_meter.start()
+                self._clear_timer()
+                self.recording_timer = asyncio.create_task(self._expire_recording())
+                return {"success": True}
+            except Exception as error:
+                return {"success": False, "error": str(error)}
+
+    async def _cancel_recording(self):
+        await self.level_meter.stop()
+        if self.recording:
+            try:
+                await self._call("CancelOperation", "b", "false")
+            except Exception as error:
+                return {"success": False, "error": str(error)}
+        self.recording = False
+        self.recording_owner = None
+        self.partial = self.error = ""
+        self._clear_timer()
+        return {"success": True}
+
+    async def cancel_recording(self, owner="panel"):
+        async with self.lock:
+            if self.recording and self.recording_owner != owner:
+                return {"success": False, "error": "请从开始录音的位置结束录音"}
+            return await self._cancel_recording()
+
+    async def stop_recording(self, owner="panel"):
+        async with self.lock:
+            if not self.recording:
+                return {"success": False, "error": self.error or "没有正在录制的语音"}
+            if self.recording_owner != owner:
+                return {"success": False, "error": "请从开始录音的位置结束录音"}
+            quiet = self.level_meter.quiet
+            await self.level_meter.stop()
+            self._clear_timer()
+            result = asyncio.get_running_loop().create_future()
+            self.pending_result = result
+            self.error = ""
+            try:
+                await self._call("StopRecording", "s", "__raw__")
+                self.recording = False
+                self.recording_owner = None
+                text = await asyncio.wait_for(result, 90)
+                if not text and self.error:
+                    return {"success": False, "error": self.error}
+                return {"success": True, "text": text, "quiet": quiet}
+            except Exception as error:
+                with contextlib.suppress(Exception):
+                    await self._call("CancelOperation", "b", "false")
+                self.recording = False
+                self.recording_owner = None
+                return {"success": False, "error": str(error) or "等待 Vinput 识别结果超时"}
+            finally:
+                self.pending_result = None
+                self.partial = ""
+
+    def _gamescope_socket(self):
+        runtime = Path(self.env["XDG_RUNTIME_DIR"])
+        try:
+            env_config = (runtime / "gamescope-environment").read_text()
+        except OSError:
+            env_config = ""
+        match = re.search(r"^GAMESCOPE_WAYLAND_DISPLAY=(gamescope-\d+)$", env_config, re.MULTILINE)
+        socket = runtime / (match[1] if match else "gamescope-0")
+        try:
+            info = socket.stat()
+            if stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid():
+                return socket
+        except OSError:
+            pass
+        return None
+
+    async def get_game_target(self):
+        if self._gamescope_socket() is None:
+            return {"target": None}
+        try:
+            session = Path(self.env["XDG_RUNTIME_DIR"], "gamescope-environment").read_text()
+            display = re.search(r"^DISPLAY=(:[0-9]+)$", session, re.MULTILINE)
+            if not display:
+                return {"target": None}
+            # Gamescope's root Xwayland publishes the displayed game and the app
+            # receiving input separately. Steam menus may take input temporarily.
+            focus, base, window = (
+                "GAMESCOPE_FOCUSED_APP", "GAMESCOPE_FOCUSED_APP_GFX", "GAMESCOPE_FOCUSED_WINDOW",
+            )
+            out = await self._x_properties(
+                {**self.env, "XAUTHORITY": "/dev/null"}, "-display", display[1], "-root", focus, base, window,
+            )
+            props = {
+                key: int(value) for key, value in
+                re.findall(r"^(GAMESCOPE_[A-Z_]+)\(CARDINAL\) = ([0-9]+)$",
+                           out, re.MULTILINE)
+            }
+            app, window_id = props.get(base, 0), props.get(window, 0)
+            if app in {0, 769} or not window_id:
+                return {"target": None}
+            return {"target": {"app": app, "windowId": window_id}, "focused": props.get(focus) == app}
+        except (OSError, asyncio.TimeoutError):
+            return {"target": None}
+
+    def _read_controls(self):
+        controls = {"floating_enabled": True, "sounds_enabled": True, "recording_seconds": 5,
+                    "icon_size": "standard", "voice_shortcut": "off", "skin": "original",
+                    "animations_enabled": True, "editing_enabled": True, "keyboard_enabled": True, "keyboard_layout": "full",
+                    "floating_position": None, "keyboard_position": None, "gamepad_keyboard_position": None, "bpm_native_keyboard_fix": True,
+                    "disable_steam_x": False, "disable_native_keyboard_autopopup": False}
+        if self.settings_file:
+            try:
+                saved = json.loads(self.settings_file.read_text())
+                for key, default in controls.items():
+                    value = saved.get(key)
+                    if key == "voice_shortcut" and key not in saved:
+                        value = "L4" if saved.get("grip_button") in ("L4", "L5") else "off"
+                    if valid_control(key, value, default):
+                        controls[key] = value
+            except (OSError, ValueError, AttributeError):
+                pass
+        return controls
+
+    async def show_desktop(self):
+        if self._gamescope_socket() is not None:
+            return {"success": False, "error": "请在游戏模式使用「切换至桌面」。"}
+        try:
+            for arguments in (
+                ("status", "org.kde.KWin"),
+                ("--expect-reply=no", "call", "org.kde.KWin", "/KWin",
+                 "org.kde.KWin", "showDesktop", "b", "true"),
+            ):
+                process = await asyncio.create_subprocess_exec(
+                    "/usr/bin/busctl", "--user", "--timeout=2s", *arguments, env=self.env,
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                )
+                try:
+                    if await asyncio.wait_for(process.wait(), 3) != 0:
+                        break
+                finally:
+                    if process.returncode is None:
+                        with contextlib.suppress(ProcessLookupError):
+                            process.kill()
+                        await process.wait()
+            else:
+                return {"success": True}
+        except (OSError, asyncio.TimeoutError):
+            pass
+        return {"success": False, "error": "无法显示 KDE 桌面。"}
+
+    async def read_desktop_clipboard(self):
+        if self._gamescope_socket() is not None:
+            return {"success": False, "error": "请允许 Steam 读取剪贴板"}
+        try:
+            process = await asyncio.create_subprocess_exec(
+                "/usr/bin/qdbus6", "org.kde.klipper", "/klipper", "org.kde.klipper.getClipboardContents",
+                env=self.env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                data, _ = await asyncio.wait_for(process.communicate(), 0.9)
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.wait()
+                raise
+            if process.returncode == 0:
+                return {"text": data.decode("utf-8", errors="replace").removesuffix("\n")[:8192]}
+        except (OSError, asyncio.TimeoutError):
+            pass
+        return {"success": False, "error": "剪贴板不可读取"}
+
+    async def predict_text(self, seed, limit=5):
+        return await asyncio.to_thread(text_prediction.suggestions, seed, limit if type(limit) is int else 5)
+
+    async def learn_text(self, word, prefix=""):
+        await asyncio.to_thread(text_prediction.record_commit, prefix, word)
+
+    async def record_prediction(self, seed, word):
+        await asyncio.to_thread(text_prediction.record_usage, seed, word)
+
+    async def nine_key_composition(self, code, reading=""):
+        return await asyncio.to_thread(nine_key.composition, code, reading)
+
+    async def nine_key_learn(self, code, word, reading=""):
+        await asyncio.to_thread(nine_key.learn, code, word, reading)
+
+    async def get_controls(self):
+        return {**self._read_controls(), "game_mode": self._gamescope_socket() is not None}
+
+    async def set_floating_enabled(self, enabled):
+        return await self.set_control("floating_enabled", enabled)
+
+    async def set_control(self, key, value):
+        controls = self._read_controls()
+        if (not isinstance(key, str) or key not in controls or not valid_control(key, value, controls[key])
+                or self.settings_file is None):
+            return {"success": False, "error": "无法保存麦克风设置"}
+        try:
+            temporary = self.settings_file.with_suffix(".tmp")
+            controls[key] = value
+            temporary.write_text(json.dumps(controls) + "\n")
+            temporary.replace(self.settings_file)
+        except OSError as error:
+            return {"success": False, "error": str(error)}
+        if key in ("voice_shortcut", "bpm_native_keyboard_fix", "disable_steam_x"):
+            self.configure_shortcuts(controls)
+        return {"success": True}
+
+    async def _close_keyboard(self):
+        process, self.keyboard_process = self.keyboard_process, None
+        self.keyboard_session = None
+        if process:
+            process.stdin.close()
+            try:
+                await asyncio.wait_for(process.wait(), 0.5)
+            except asyncio.TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+
+    async def keyboard_pinyin_close(self, session):
+        async with self.keyboard_lock:
+            if session == self.keyboard_session:
+                await self._close_keyboard()
+
+    async def keyboard_pinyin(self, session, action, value=None):
+        if (not isinstance(session, str) or len(session) > 80
+                or action not in ("key", "candidate", "previous", "next", "reset")
+                or type(value) not in (str, int, type(None))
+                or (isinstance(value, str) and len(value) > 10)):
+            return {"success": False, "error": "无效的拼音按键"}
+        async with self.keyboard_lock:
+            if not self._read_controls()["keyboard_enabled"]:
+                return {"success": False, "error": "虚拟键盘已关闭"}
+            try:
+                if session != self.keyboard_session or not self.keyboard_process or self.keyboard_process.returncode is not None:
+                    await self._close_keyboard()
+                    self.keyboard_process = await asyncio.create_subprocess_exec(
+                        "/usr/bin/python3", str(Path(__file__).with_name("local_pinyin.py")),
+                        env=self.env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    self.keyboard_session = session
+                process = self.keyboard_process
+                process.stdin.write((json.dumps([action, value]) + "\n").encode())
+                await asyncio.wait_for(process.stdin.drain(), 0.5)
+                response = await asyncio.wait_for(process.stdout.readline(), 2)
+                return json.loads(response)
+            except (OSError, ValueError, asyncio.TimeoutError):
+                await self._close_keyboard()
+                return {"success": False, "error": "本地拼音暂时不可用，请收起后重新打开键盘。"}
+
+    async def insert_game_text(self, text, target):
+        if not isinstance(text, str):
+            return {"success": False, "error": "填写内容无效"}
+        text = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", text).strip()
+        if not text or len(text) > 1000:
+            return {"success": False, "error": "填写内容为空或超过 1000 字符"}
+        return await self._game_input(target, text=text)
+
+    async def backspace_game(self, count, target):
+        if type(count) is not int or not 1 <= count <= 80:
+            return {"success": False, "error": "退格次数无效"}
+        return await self._game_input(target, "--backspace", str(count))
+
+    async def _game_input(self, target, *args, text=""):
+        current = await self.get_game_target()
+        if not current.get("focused") or current["target"] != target:
+            return {"success": False, "error": "游戏窗口或输入焦点已切换，未填写文字。"}
+        socket = self._gamescope_socket()
+        if socket is None:
+            return {"success": False, "error": "游戏模式的 Gamescope 输入服务不可用"}
+        helper = Path(__file__).with_name("gamescope_input.py")
+        process = await asyncio.create_subprocess_exec(
+            "/usr/bin/python3", str(helper), str(socket), *args,
+            env=self.env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _, error = await asyncio.wait_for(process.communicate(text.encode("utf-8")), 10)
+        except asyncio.TimeoutError:
+            return {"success": False, "error": "等待 Gamescope 填写超时，请检查游戏输入框"}
+        finally:
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+        if process.returncode:
+            return {
+                "success": False,
+                "error": error.decode(errors="replace").strip().splitlines()[-1] if error.strip() else "Gamescope 填写失败",
+            }
+        return {"success": True}

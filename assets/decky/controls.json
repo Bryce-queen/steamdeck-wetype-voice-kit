@@ -1,0 +1,21 @@
+{
+ "floating_enabled": true,
+ "sounds_enabled": true,
+ "recording_seconds": 10,
+ "icon_size": "standard",
+ "voice_shortcut": "off",
+ "skin": "cyberpunk",
+ "animations_enabled": false,
+ "editing_enabled": true,
+ "keyboard_enabled": true,
+ "keyboard_layout": "full",
+ "floating_position": null,
+ "keyboard_position": null,
+ "gamepad_keyboard_position": {
+  "x": 0.5,
+  "y": 1
+ },
+ "bpm_native_keyboard_fix": true,
+ "disable_steam_x": false,
+ "disable_native_keyboard_autopopup": true
+}
